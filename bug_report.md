@@ -350,3 +350,32 @@ Every booking creation and cancellation sends a simulated notification and write
 ## Verification
 
 Beyond fixing each bug individually, we did one final end-to-end pass against the running application, checking every rule in the spec, including authentication, booking validation, refund calculations, pagination, multi-tenant isolation, and all concurrency scenarios under real concurrent load. We also verified every API endpoint against the documented contract using real HTTP requests to the Docker build. That final review didn't uncover any additional issues.
+
+**Every status/error code, confirmed live:**
+
+| Code | Confirmed on |
+|---|---|
+| 200 | login, refresh, logout, every GET endpoint, cancel |
+| 201 | register, create room, create booking |
+| 400 `INVALID_BOOKING_WINDOW` | past start, bad duration, malformed datetime |
+| 401 `INVALID_CREDENTIALS` / `UNAUTHORIZED` | bad login, missing/expired/revoked/reused tokens |
+| 403 `FORBIDDEN` | non-admin hitting admin-only endpoints |
+| 404 `ROOM_NOT_FOUND` / `BOOKING_NOT_FOUND` | unknown or cross-org resource IDs |
+| 409 `USERNAME_TAKEN` / `ROOM_CONFLICT` / `QUOTA_EXCEEDED` / `ALREADY_CANCELLED` | duplicate registration, overlapping bookings, quota breach, double cancel |
+| 429 `RATE_LIMITED` | more than 20 booking requests/minute |
+
+**Every response shape, confirmed field-for-field (exact match, no extra or missing fields):**
+
+| Response | Fields |
+|---|---|
+| Register | `user_id, org_id, username, role` |
+| Login / Refresh | `access_token, refresh_token, token_type` |
+| Room | `id, org_id, name, capacity, hourly_rate_cents` |
+| Booking | `id, reference_code, room_id, user_id, start_time, end_time, status, price_cents, created_at` |
+| Booking list | `items, page, limit, total` |
+| Booking detail | Booking fields + `refunds` |
+| Cancel response | `id, status, refund_percent, refund_amount_cents` |
+| Availability | `room_id, date, busy` |
+| Stats | `room_id, total_confirmed_bookings, total_revenue_cents` |
+| Usage report | `from, to, rooms` |
+| CSV export header | `id,reference_code,room_id,user_id,start_time,end_time,status,price_cents` |
