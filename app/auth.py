@@ -23,6 +23,10 @@ from .models import User
 # longer be used.
 _revoked_tokens: set[str] = set()
 
+# Refresh tokens presented to /auth/refresh are single-use; consumed jtis
+# are recorded here.
+_used_refresh_jtis: set[str] = set()
+
 _PBKDF2_ROUNDS = 100_000
 
 
@@ -84,6 +88,13 @@ def decode_token(token: str) -> dict:
 
 def revoke_access_token(payload: dict) -> None:
     _revoked_tokens.add(payload["jti"])
+
+
+def consume_refresh_token(payload: dict) -> None:
+    jti = payload["jti"]
+    if jti in _used_refresh_jtis:
+        raise AppError(401, "UNAUTHORIZED", "Refresh token already used")
+    _used_refresh_jtis.add(jti)
 
 
 def get_token_payload(request: Request) -> dict:
