@@ -1,5 +1,7 @@
 """Booking creation, listing, detail and cancellation."""
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query
@@ -22,6 +24,36 @@ MIN_DURATION_HOURS = 1
 MAX_DURATION_HOURS = 8
 QUOTA_LIMIT = 3
 QUOTA_WINDOW_HOURS = 24
+
+_room_locks: dict[int, threading.Lock] = {}
+_user_locks: dict[int, threading.Lock] = {}
+_booking_locks: dict[int, threading.Lock] = {}
+_lock_registry = threading.Lock()
+
+
+def _lock_for(lock_map: dict[int, threading.Lock], key: int) -> threading.Lock:
+    with _lock_registry:
+        if key not in lock_map:
+            lock_map[key] = threading.Lock()
+        return lock_map[key]
+
+
+@contextmanager
+def _creation_lock(room_id: int, user_id: int):
+    room_lock = _lock_for(_room_locks, room_id)
+    user_lock = _lock_for(_user_locks, user_id)
+    with room_lock:
+        with user_lock:
+            yield
+
+
+@contextmanager
+def _cancellation_lock(room_id: int, booking_id: int):
+    room_lock = _lock_for(_room_locks, room_id)
+    booking_lock = _lock_for(_booking_locks, booking_id)
+    with room_lock:
+        with booking_lock:
+            yield
 
 
 def _pricing_warmup() -> None:
@@ -99,25 +131,26 @@ def create_booking(
     if room is None:
         raise AppError(404, "ROOM_NOT_FOUND", "Room not found")
 
-    if _has_conflict(db, room.id, start, end):
-        raise AppError(409, "ROOM_CONFLICT", "Room already booked for this interval")
+    with _creation_lock(room.id, user.id):
+        if _has_conflict(db, room.id, start, end):
+            raise AppError(409, "ROOM_CONFLICT", "Room already booked for this interval")
 
-    _check_quota(db, user.id, now, start)
+        _check_quota(db, user.id, now, start)
 
-    price_cents = room.hourly_rate_cents * duration_hours
-    booking = Booking(
-        room_id=room.id,
-        user_id=user.id,
-        start_time=start,
-        end_time=end,
-        status="confirmed",
-        reference_code=reference.next_reference_code(),
-        price_cents=price_cents,
-        created_at=now,
-    )
-    db.add(booking)
-    db.commit()
-    db.refresh(booking)
+        price_cents = room.hourly_rate_cents * duration_hours
+        booking = Booking(
+            room_id=room.id,
+            user_id=user.id,
+            start_time=start,
+            end_time=end,
+            status="confirmed",
+            reference_code=reference.next_reference_code(),
+            price_cents=price_cents,
+            created_at=now,
+        )
+        db.add(booking)
+        db.commit()
+        db.refresh(booking)
 
     stats.record_create(room.id, price_cents)
     cache.invalidate_availability(room.id, start.date().isoformat())
@@ -196,25 +229,28 @@ def cancel_booking(
     if user.role != "admin" and booking.user_id != user.id:
         raise AppError(404, "BOOKING_NOT_FOUND", "Booking not found")
 
-    if booking.status == "cancelled":
-        raise AppError(409, "ALREADY_CANCELLED", "Booking already cancelled")
+    with _cancellation_lock(booking.room_id, booking.id):
+        db.refresh(booking)
 
-    now = datetime.utcnow()
-    notice = booking.start_time - now
-    if notice >= timedelta(hours=48):
-        refund_percent = 100
-    elif notice >= timedelta(hours=24):
-        refund_percent = 50
-    else:
-        refund_percent = 0
+        if booking.status == "cancelled":
+            raise AppError(409, "ALREADY_CANCELLED", "Booking already cancelled")
 
-    refund_amount = refund_amount_cents(booking.price_cents, refund_percent)
+        now = datetime.utcnow()
+        notice = booking.start_time - now
+        if notice >= timedelta(hours=48):
+            refund_percent = 100
+        elif notice >= timedelta(hours=24):
+            refund_percent = 50
+        else:
+            refund_percent = 0
 
-    log_refund(db, booking, refund_percent, refund_amount)
+        refund_amount = refund_amount_cents(booking.price_cents, refund_percent)
 
-    _settlement_pause()
-    booking.status = "cancelled"
-    db.commit()
+        log_refund(db, booking, refund_percent, refund_amount)
+
+        _settlement_pause()
+        booking.status = "cancelled"
+        db.commit()
 
     stats.record_cancel(booking.room_id, booking.price_cents)
     cache.invalidate_report(user.org_id)
